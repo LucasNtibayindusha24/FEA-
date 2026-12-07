@@ -1,0 +1,205 @@
+"""
+Battle Bot head latch: 2D finite element analysis (FEA) of the lever.
+Plane stress, linear triangles, PLA (E = 3500 MPa, nu = 0.36), 4 mm thick.
+Units: mm, N, MPa.
+
+Run:  python lever_fea_all.py
+Needs: numpy, scipy, matplotlib  (all included in Google Colab)
+Writes: lever_fea_stress.png and prints the results table.
+"""
+"""2D plane-stress FEA of the rev C latch lever (CST elements). Units: mm, N, MPa."""
+import numpy as np, scipy.sparse as sp, scipy.sparse.linalg as spla, sys, json
+from scipy.spatial import Delaunay
+E_, NU, T = 3500.0, 0.36, 4.0           # PLA modulus, Poisson, thickness
+HW, H, YC, RB, RH = 3.0, 39.0, 21.0, 5.0, 1.6   # bar half width, length, pivot y, boss r, pivot hole r
+YP, RP = 36.0, 1.5                       # top pin centre and radius
+F = 20.0
+
+def fillet_regions(R):
+    regs=[]
+    if R<=0: return regs
+    s=np.sqrt((RB+R)**2-(HW+R)**2)
+    for sx in (1,-1):
+        for sy in (1,-1):
+            f=np.array([sx*(HW+R), YC+sy*s]); c=np.array([0,YC])
+            P=c+RB*(f-c)/np.linalg.norm(f-c)
+            regs.append((sx,sy,f,P))
+    return regs
+
+def inside(p,R):
+    x,y=p[:,0],p[:,1]
+    bar=(np.abs(x)<=HW+1e-9)&(y>=-1e-9)&(y<=H+1e-9)
+    boss=(x**2+(y-YC)**2)<=RB**2+1e-9
+    m=bar|boss
+    for sx,sy,f,P in fillet_regions(R):
+        ylo,yhi=sorted([P[1],f[1]])
+        inbox=(sx*x>=HW-1e-9)&(sx*x<=abs(f[0])+1e-9)&(y>=ylo-1e-9)&(y<=yhi+1e-9)
+        out=((x-f[0])**2+(y-f[1])**2)>=R**2-1e-9
+        m|=inbox&out
+    hole=(x**2+(y-YC)**2)<RH**2-1e-9
+    return m&~hole
+
+def boundary_pts(R,h):
+    pts=[]
+    def seg(a,b):
+        n=max(int(np.ceil(np.linalg.norm(np.subtract(b,a))/h)),1)
+        for i in range(n+1): pts.append(np.array(a)+(np.array(b)-np.array(a))*i/n)
+    def arc(c,r,a0,a1):
+        n=max(int(np.ceil(abs(a1-a0)*r/h)),2)
+        for a in np.linspace(a0,a1,n+1): pts.append(np.array(c)+r*np.array([np.cos(a),np.sin(a)]))
+    seg((-HW,0),(HW,0)); seg((-HW,H),(HW,H))
+    seg((HW,0),(HW,H)); seg((-HW,0),(-HW,H))
+    arc((0,YC),RB,0,2*np.pi); arc((0,YC),RH,0,2*np.pi)
+    for sx,sy,f,P in fillet_regions(R):
+        a0=np.arctan2(P[1]-f[1],P[0]-f[0]); a1=np.arctan2(0, -sx) if True else 0
+        # arc from tangent point on boss to tangent point on bar edge
+        tb=np.array([sx*HW,f[1]]); a1=np.arctan2(tb[1]-f[1],tb[0]-f[0])
+        d=(a1-a0+np.pi)%(2*np.pi)-np.pi
+        arc(f,R,a0,a0+d)
+    P=np.array(pts); return P[inside(P,R)|True]
+
+def mesh(R,hc,hf,rf=2.0):
+    xs=np.arange(-RB,RB+hc/2,hc); ys=np.arange(0,H+hc/2,hc)
+    X,Y=np.meshgrid(xs,ys); g=np.c_[X.ravel(),Y.ravel()]
+    # fine patches around the four bar/boss junctions and the pivot hole
+    sj=np.sqrt(RB**2-HW**2)
+    centres=[(sx*HW,YC+sy*sj) for sx in (1,-1) for sy in (1,-1)]+[(0,YC)]
+    fine=[]
+    for cx,cy in centres:
+        rr=rf if (cx,cy)!=(0,YC) else RH+1.2
+        a=np.arange(-rr,rr+hf/2,hf); A,B=np.meshgrid(a+cx,a+cy)
+        q=np.c_[A.ravel(),B.ravel()]; fine.append(q[(q[:,0]-cx)**2+(q[:,1]-cy)**2<=rr**2])
+    pts=np.vstack([g]+fine)
+    pts=pts[inside(pts,R)]
+    bp=boundary_pts(R,hf)
+    # drop interior points too close to the boundary to avoid slivers
+    from scipy.spatial import cKDTree
+    tb=cKDTree(bp); d,_=tb.query(pts); 
+    loc_h=np.where(np.min([np.hypot(pts[:,0]-cx,pts[:,1]-cy) for cx,cy in centres],axis=0)<=rf,hf,hc)
+    pts=pts[d>0.45*loc_h]
+    allp=np.vstack([pts,bp]); allp=np.unique(np.round(allp,6),axis=0)
+    tri=Delaunay(allp).simplices
+    cen=allp[tri].mean(1); tri=tri[inside(cen,R)]
+    # remove degenerate
+    a=allp[tri]; area=0.5*((a[:,1,0]-a[:,0,0])*(a[:,2,1]-a[:,0,1])-(a[:,2,0]-a[:,0,0])*(a[:,1,1]-a[:,0,1]))
+    tri=tri[np.abs(area)>1e-8]; a=allp[tri]
+    area=0.5*((a[:,1,0]-a[:,0,0])*(a[:,2,1]-a[:,0,1])-(a[:,2,0]-a[:,0,0])*(a[:,1,1]-a[:,0,1]))
+    tri[area<0]=tri[area<0][:,[0,2,1]]
+    used=np.unique(tri); remap=-np.ones(len(allp),int); remap[used]=np.arange(len(used))
+    return allp[used],remap[tri]
+
+def solve(R,hc,hf):
+    p,t=mesh(R,hc,hf); n=len(p)
+    D=E_/(1-NU**2)*np.array([[1,NU,0],[NU,1,0],[0,0,(1-NU)/2]])
+    rows=[];cols=[];vals=[];Bs=[]
+    for e in t:
+        x=p[e,0];y=p[e,1]
+        A2=(x[1]-x[0])*(y[2]-y[0])-(x[2]-x[0])*(y[1]-y[0])
+        b=np.array([y[1]-y[2],y[2]-y[0],y[0]-y[1]]);c=np.array([x[2]-x[1],x[0]-x[2],x[1]-x[0]])
+        B=np.zeros((3,6));B[0,0::2]=b;B[1,1::2]=c;B[2,0::2]=c;B[2,1::2]=b;B/=A2
+        Ke=T*(A2/2)*B.T@D@B; Bs.append(B)
+        dof=np.ravel([[2*i,2*i+1] for i in e])
+        rows+=list(np.repeat(dof,6));cols+=list(np.tile(dof,6));vals+=list(Ke.ravel())
+    K=sp.csr_matrix((vals,(rows,cols)),shape=(2*n,2*n))
+    # pivot: nodes on hole rotate rigidly about the pin centre (hinge)
+    rh=np.hypot(p[:,0],p[:,1]-YC); hole=np.where(np.abs(rh-RH)<1e-4)[0]
+    # bottom pin contact: left face, y 2..4, horizontal restraint
+    pin=np.array([np.argmin(np.hypot(p[:,0]+HW,p[:,1]-3.0))])
+    # load: 20 N in +x spread over nodes inside the top pin circle
+    load=np.where(np.hypot(p[:,0],p[:,1]-YP)<=RP+1e-9)[0]
+    f=np.zeros(2*n); f[2*load]=F/len(load)
+    slave=set(np.r_[2*hole,2*hole+1]); fixed=set(2*pin)
+    free=[d for d in range(2*n) if d not in slave and d not in fixed]
+    m=len(free); Tm=sp.lil_matrix((2*n,m+1))
+    for j,d in enumerate(free): Tm[d,j]=1
+    for i in hole:
+        Tm[2*i,m]=-(p[i,1]-YC); Tm[2*i+1,m]=p[i,0]
+    Tm=Tm.tocsr(); Kr=(Tm.T@K@Tm).tocsc(); fr=Tm.T@f
+    q=spla.spsolve(Kr,fr); u=Tm@q
+    S=np.array([D@Bs[k]@u[np.ravel([[2*i,2*i+1] for i in e])] for k,e in enumerate(t)])
+    vm=np.sqrt(S[:,0]**2-S[:,0]*S[:,1]+S[:,1]**2+3*S[:,2]**2)
+    # reaction check at bottom pin
+    Rpin=(K@u)[2*pin].sum()
+    return p,t,vm,S,u,Rpin
+
+
+def run_case_a(R,hc,hf):
+    p,t,vm,S,u,Rpin=solve(R,hc,hf)
+    cen=p[t].mean(1); away=np.hypot(cen[:,0]+HW,cen[:,1]-3.0)>2.0
+    k=np.argmax(np.where(away,vm,0))
+    band=(np.abs(cen[:,1]-30)<0.4)&(np.abs(cen[:,0])>2.6)
+    return dict(p=p,t=t,vm=vm,peak=float(vm[k]),reaction=float(Rpin),nominal=float(np.abs(S[band,1]).max()))
+
+def solveB(R,hc,hf):
+    p,t=mesh(R,hc,hf); n=len(p)
+    D=E_/(1-NU**2)*np.array([[1,NU,0],[NU,1,0],[0,0,(1-NU)/2]])
+    rows=[];cols=[];vals=[];Bs=[]
+    for e in t:
+        x=p[e,0];y=p[e,1];A2=(x[1]-x[0])*(y[2]-y[0])-(x[2]-x[0])*(y[1]-y[0])
+        b=np.array([y[1]-y[2],y[2]-y[0],y[0]-y[1]]);c=np.array([x[2]-x[1],x[0]-x[2],x[1]-x[0]])
+        B=np.zeros((3,6));B[0,0::2]=b;B[1,1::2]=c;B[2,0::2]=c;B[2,1::2]=b;B/=A2
+        Ke=T*(A2/2)*B.T@D@B;Bs.append(B);dof=np.ravel([[2*i,2*i+1] for i in e])
+        rows+=list(np.repeat(dof,6));cols+=list(np.tile(dof,6));vals+=list(Ke.ravel())
+    K=sp.csr_matrix((vals,(rows,cols)),shape=(2*n,2*n))
+    hole=np.where(np.abs(np.hypot(p[:,0],p[:,1]-YC)-RH)<1e-4)[0]
+    bot=np.argmin(np.hypot(p[:,0]+HW,p[:,1]-3.0)); top=np.argmin(np.hypot(p[:,0],p[:,1]-YP))
+    f=np.zeros(2*n); f[2*bot]=-20.0      # punch pushes the bottom of the lever
+    slave=set(np.r_[2*hole,2*hole+1]); fixed={2*top}   # door holds the top pin
+    free=[d for d in range(2*n) if d not in slave and d not in fixed]; m=len(free)
+    Tm=sp.lil_matrix((2*n,m+1))
+    for j,d in enumerate(free): Tm[d,j]=1
+    for i in hole: Tm[2*i,m]=-(p[i,1]-YC); Tm[2*i+1,m]=p[i,0]
+    Tm=Tm.tocsr(); q=spla.spsolve((Tm.T@K@Tm).tocsc(),Tm.T@f); u=Tm@q
+    S=np.array([D@Bs[k]@u[np.ravel([[2*i,2*i+1] for i in e])] for k,e in enumerate(t)])
+    vm=np.sqrt(S[:,0]**2-S[:,0]*S[:,1]+S[:,1]**2+3*S[:,2]**2)
+    cen=p[t].mean(1); away=(np.hypot(cen[:,0]+HW,cen[:,1]-3)>2)&(np.hypot(cen[:,0],cen[:,1]-YP)>2)
+    k=np.argmax(np.where(away,vm,0)); Rtop=(K@u)[2*top]
+    return p,t,vm,cen,k,Rtop
+
+import matplotlib; matplotlib.use('Agg')
+import matplotlib.pyplot as plt, matplotlib.tri as mtri
+plt.rcParams.update({'font.family':'DejaVu Sans','font.size':11})
+def plot(A,B):
+    fig,axs=plt.subplots(1,3,figsize=(14,7.4),gridspec_kw=dict(width_ratios=[1,1,1.35],wspace=0.35),dpi=200)
+    vmax=20
+    def draw(ax,d,title,zoom=None):
+        p,t,vm=d['p'],d['t'],d['vm']; tr=mtri.Triangulation(p[:,0],p[:,1],t)
+        im=ax.tripcolor(tr,facecolors=np.clip(vm,0,vmax),cmap='Reds',vmin=0,vmax=vmax,edgecolors='none')
+        ax.set_aspect('equal'); ax.set_title(title,fontsize=12,loc='left')
+        c=p[t].mean(1); away=(np.hypot(c[:,0]+3,c[:,1]-3)>2)&(np.hypot(c[:,0],c[:,1]-36)>2); k=np.argmax(np.where(away,vm,0))
+        if zoom: ax.set_xlim(*zoom[0]); ax.set_ylim(*zoom[1])
+        else: ax.set_xlim(-7,7); ax.set_ylim(-1.5,40.5)
+        for s in ax.spines.values(): s.set_visible(False)
+        ax.tick_params(labelsize=9,colors='#555'); ax.set_xlabel('mm',fontsize=9,color='#555')
+        return im,c[k],vm[k]
+    im,pk,v=draw(axs[0],A,'(a) Table 2 case:\n20 N at the top pin')
+    axs[0].annotate(f'peak {v:.1f} MPa',xy=pk,xytext=(-6.8,10),fontsize=10,arrowprops=dict(arrowstyle='-',lw=1))
+    im,pkb,vb=draw(axs[1],B,'(b) Punch at the bottom pin,\ndoor held at the top')
+    axs[1].annotate(f'peak {vb:.1f} MPa',xy=pkb,xytext=(-6.8,10),fontsize=10,arrowprops=dict(arrowstyle='-',lw=1))
+    for ax,lab in ((axs[0],'20 N'),(axs[1],None)):
+        ax.plot(0,21,'o',ms=5,color='#2b2b2b'); ax.text(1.9,21,'pivot',fontsize=9,va='center')
+    axs[0].annotate('',xy=(1.6,36),xytext=(5.5,36),arrowprops=dict(arrowstyle='<-',lw=1.8,color='#1f4e8c'));axs[0].text(3.2,37.2,'20 N',fontsize=9,color='#1f4e8c')
+    axs[0].plot(-3,3,'^',ms=7,color='#1f4e8c',clip_on=False);axs[0].text(-6.8,0.2,'pin contact',fontsize=9,color='#1f4e8c')
+    axs[1].annotate('',xy=(-3,3),xytext=(1.0,3),arrowprops=dict(arrowstyle='<-',lw=1.8,color='#1f4e8c'));axs[1].text(-0.2,4.3,'20 N',fontsize=9,color='#1f4e8c')
+    axs[1].plot(0,36,'^',ms=7,color='#1f4e8c');axs[1].text(1.0,38.2,'door holds pin',fontsize=9,color='#1f4e8c')
+    im,_,_=draw(axs[2],B,'(c) Close-up of (b) where the\nbar meets the pivot boss',zoom=((-5.5,1.0),(13.5,24.5)))
+    axs[2].plot(0,21,'o',ms=5,color='#2b2b2b')
+    axs[2].annotate(f'{vb:.1f} MPa at the\n1 mm fillet',xy=pkb,xytext=(-5.3,14.2),fontsize=10,arrowprops=dict(arrowstyle='-',lw=1))
+    cb=fig.colorbar(im,ax=axs,orientation='vertical',fraction=0.025,pad=0.02); cb.set_label('von Mises stress (MPa), 20 MPa = allowable',fontsize=10)
+    fig.savefig('lever_fea_stress.png',bbox_inches='tight',facecolor='white')
+
+if __name__=='__main__':
+    print('Check: beam theory bending stress at y = 30 mm is 6*(20*6)/(4*6^2) = 5.0 MPa')
+    res={}
+    print(f"{'Case':<6}{'Corner':<14}{'Nodes':>8}{'Peak (MPa)':>12}{'Reaction (N)':>14}")
+    for R,name in ((0.0,'sharp'),(1.0,'1 mm fillet')):
+        for hc,hf in ((0.30,0.10),(0.20,0.05)):
+            A=run_case_a(R,hc,hf)
+            print(f"{'a':<6}{name:<14}{len(A['p']):>8}{A['peak']:>12.1f}{A['reaction']:>14.2f}   (nominal at y=30: {A['nominal']:.2f} MPa)")
+            p,t,vm,cen,k,Rtop=solveB(R,hc,hf)
+            print(f"{'b':<6}{name:<14}{len(p):>8}{vm[k]:>12.1f}{abs(Rtop):>14.2f}")
+            res[(R,hf)]=(A,dict(p=p,t=t,vm=vm))
+    print('Expected reactions from statics: case a 20*15/18 = 16.67 N, case b 20*18/15 = 24.0 N')
+    A,B=res[(1.0,0.05)]
+    plot(A,B)
+    print('Saved lever_fea_stress.png')
